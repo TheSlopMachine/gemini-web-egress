@@ -21,6 +21,21 @@ const RESPONSE_START_TIMEOUT_MS = 60000;
 const RESPONSE_TOTAL_TIMEOUT_MS = 10 * 60 * 1000;
 const POLL_INTERVAL_MS = 200;
 const STABLE_TICKS_REQUIRED = 6;
+// An unfinished JSON answer (a cut-off tool call) must stay unchanged this long
+// before it counts as final, in case Gemini pauses while thinking.
+const STRUCTURED_STABLE_TICKS_REQUIRED = 100;
+
+function isUnfinishedStructured(text) {
+  const trimmed = (text || '').trim();
+  if (!/^(```|\{|\[)/.test(trimmed)) return false;
+  const body = trimmed.replace(/^```[a-z]*\s*/i, '').replace(/\s*```\s*$/, '');
+  try {
+    JSON.parse(body);
+    return false;
+  } catch {
+    return true;
+  }
+}
 const SESSION_IDLE_MS = 30 * 60 * 1000;
 const PAUSE_AFTER_MS = 30 * 1000;
 
@@ -975,7 +990,8 @@ async function handleChat(response, input) {
         return;
       }
 
-      if (started && !generating && stableTicks >= STABLE_TICKS_REQUIRED) {
+      const requiredTicks = isUnfinishedStructured(snap.text) ? STRUCTURED_STABLE_TICKS_REQUIRED : STABLE_TICKS_REQUIRED;
+      if (started && !generating && stableTicks >= requiredTicks) {
         emitTail(snap.text);
         if (snap.text && !snap.text.startsWith(sentText)) {
           log('warn', 'response text diverged from streamed prefix', { sent_len: sentText.length, final_len: snap.text.length });
