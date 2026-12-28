@@ -684,6 +684,51 @@ async function isGenerating(page) {
   }, STOP_SELECTORS).catch(() => false);
 }
 
+async function startNewChat(page) {
+  try {
+    const clicked = await page.evaluate(() => {
+      const selectors = [
+        '[data-test-id="new-chat-button"] a',
+        '[data-test-id="new-chat-button"]',
+        'a[href="/app"]',
+        'a[aria-label*="New chat" i]',
+        'button[aria-label*="New chat" i]',
+        'a[aria-label*="Новый чат" i]',
+        'button[aria-label*="Новый чат" i]',
+      ];
+      for (const selector of selectors) {
+        const element = document.querySelector(selector);
+        if (element && element.offsetParent !== null) {
+          element.click();
+          return true;
+        }
+      }
+      return false;
+    });
+    if (!clicked) return false;
+    const deadline = Date.now() + 6000;
+    while (Date.now() < deadline) {
+      const state = await page.evaluate(() => {
+        const turns = document.querySelectorAll('user-query, model-response, .conversation-container');
+        return { path: location.pathname, turns: turns.length };
+      }).catch(() => null);
+      if (state && state.path === '/app' && state.turns === 0) return true;
+      await page.waitForTimeout(150);
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+async function insertPrompt(page, promptBox, prompt) {
+  const started = Date.now();
+  await promptBox.click();
+  // insertText keeps the prompt byte for byte. Writing the DOM directly is
+  // faster but changes whitespace, and the model then ignores the tool protocol.
+  await page.keyboard.insertText(prompt);
+  log('info', 'prompt insert', { ms: Date.now() - started, length: prompt.length });
+}
 async function submitPrompt(page, prompt) {
   let promptBox = null;
   for (const selector of PROMPT_SELECTORS) {
@@ -700,9 +745,7 @@ async function submitPrompt(page, prompt) {
     }
     promptBox = retry.element;
   }
-  await promptBox.click();
-  // insertText avoids slow per-character typing and preserves newlines safely.
-  await page.keyboard.insertText(prompt);
+  await insertPrompt(page, promptBox, prompt);
   await page.waitForTimeout(150);
   for (const selector of SEND_SELECTORS) {
     const button = await page.$(selector);
@@ -800,10 +843,15 @@ async function handleChat(response, input) {
 
   await withSession(account, input.cookies, async (current) => {
     const page = current.page;
+    const t0 = Date.now();
+    const marks = {};
+    const mark = (name) => { marks[name] = Date.now() - t0; };
     const targetUrl = typeof input.conversation_url === 'string' && input.conversation_url.startsWith(BASE + '/app/')
       ? input.conversation_url
       : APP_URL;
-    if (current.dirty || (!current.fresh && page.url() !== targetUrl) || (targetUrl !== APP_URL && page.url() !== targetUrl)) {
+    const canReuse = !current.dirty && !current.fresh && targetUrl === APP_URL && page.url().startsWith(APP_URL);
+    const reused = canReuse && (page.url() === APP_URL || await startNewChat(page));
+    if (!reused && (current.dirty || (!current.fresh && page.url() !== targetUrl) || (targetUrl !== APP_URL && page.url() !== targetUrl))) {
       for (let attempt = 0; ; attempt++) {
         try {
           await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: PAGE_READY_TIMEOUT_MS });
@@ -818,7 +866,9 @@ async function handleChat(response, input) {
       current.selectedEffort = '';
     }
     current.fresh = false;
+    mark('nav');
     const ready = await waitForPromptBox(page, 30000);
+    mark('prompt_ready');
     if (!ready.element) {
       const status = ready.state.status === 'auth_required' ? 401 : ready.state.status === 'risk_challenge' ? 429 : 504;
       retireSession(account, current, ready.state.status);
@@ -833,6 +883,7 @@ async function handleChat(response, input) {
       await selectReasoningEffort(page, input.reasoning_effort);
       current.selectedEffort = input.reasoning_effort;
     }
+    mark('mode_selected');
     const cleanupFiles = await attachFiles(page, input.attachments);
     const before = await snapshotResponses(page);
     try {
@@ -841,6 +892,7 @@ async function handleChat(response, input) {
       cleanupFiles();
     }
 
+    mark('submitted');
     response.writeHead(200, {
       'content-type': 'text/event-stream; charset=utf-8',
       'cache-control': 'no-cache',
@@ -875,6 +927,7 @@ async function handleChat(response, input) {
       }
 
       if (snap.count > before.count) {
+        if (!marks.first_change && (snap.text || snap.thought)) mark('first_change');
         if (snap.thought && snap.thought.length > sentThought.length && snap.thought.startsWith(sentThought)) {
           sendSSE(response, 'reasoning', { delta: snap.thought.slice(sentThought.length) });
           sentThought = snap.thought;
@@ -889,7 +942,13 @@ async function handleChat(response, input) {
         }
         // Hold back an in-progress code block until generation stops so syntax
         // highlighting and DOM mutations cannot break append-only SSE deltas.
-        const candidate = generating && snap.hasCodeBlock ? snap.textBeforeCode : snap.text;
+        // Raw JSON (tool calls) is rendered as markdown while it streams, so its
+        // text can be rewritten. Hold it back until generation stops.
+        const looksStructured = /^\s*(```|\{|\[)/.test(snap.text);
+        let candidate = generating && looksStructured ? '' : (generating && snap.hasCodeBlock ? snap.textBeforeCode : snap.text);
+        // Inline markdown (`code`, **bold**) is rewritten once its closing marker
+        // arrives, so while generating only emit complete lines.
+        if (generating && candidate) candidate = candidate.slice(0, candidate.lastIndexOf('\n') + 1);
         if (candidate && candidate.length > sentText.length && candidate.startsWith(sentText)) {
           emitTail(candidate);
           started = true;
@@ -921,6 +980,8 @@ async function handleChat(response, input) {
         if (snap.text && !snap.text.startsWith(sentText)) {
           log('warn', 'response text diverged from streamed prefix', { sent_len: sentText.length, final_len: snap.text.length });
         }
+        mark('done');
+        log('info', 'chat timing ms', { ...marks, model: input.model, effort: input.reasoning_effort || '', prompt_len: prompt.length, out_len: sentText.length, head: sentText.slice(0, 120), tail: sentText.slice(-160) });
         const cookies = exportCookies(await current.context.cookies());
         sendSSE(response, 'done', { finished: true, cookies });
         response.end();
