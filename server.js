@@ -27,13 +27,31 @@ const STRUCTURED_STABLE_TICKS_REQUIRED = 100;
 
 function isUnfinishedStructured(text) {
   const trimmed = (text || '').trim();
-  if (!/^(```|\{|\[)/.test(trimmed)) return false;
-  const body = trimmed.replace(/^```[a-z]*\s*/i, '').replace(/\s*```\s*$/, '');
+  if (!trimmed) return false;
+  if (trimmed.startsWith('```')) {
+    return trimmed.length <= 3 || !trimmed.endsWith('```');
+  }
+  const first = trimmed[0];
+  if (first !== '{' && first !== '[') return false;
+  const expectedClose = first === '{' ? '}' : ']';
+  if (!trimmed.endsWith(expectedClose)) return true;
   try {
-    JSON.parse(body);
+    JSON.parse(trimmed);
     return false;
   } catch {
-    return true;
+    // Gemini's prose renderer can unescape quotes or insert newlines inside
+    // bare JSON, making JSON.parse fail even when the response is complete.
+    // Check outer delimiter balance so we only wait on genuinely cut-off text.
+    let braces = 0;
+    let brackets = 0;
+    for (let i = 0; i < trimmed.length; i++) {
+      const ch = trimmed[i];
+      if (ch === '{') braces++;
+      else if (ch === '}') braces--;
+      else if (ch === '[') brackets++;
+      else if (ch === ']') brackets--;
+    }
+    return braces !== 0 || brackets !== 0;
   }
 }
 const SESSION_IDLE_MS = 30 * 60 * 1000;
@@ -645,6 +663,30 @@ async function snapshotResponses(page) {
           const code = pre.querySelector('code');
           const body = (code ? (code.textContent || '') : (pre.textContent || '')).replace(/\n+$/, '');
           pre.replaceWith(document.createTextNode(`\n\`\`\`\n${body}\n\`\`\`\n`));
+        }
+      }
+      for (const mathEl of clone.querySelectorAll('[data-math]')) {
+        if (!mathEl.parentNode) continue;
+        const tex = mathEl.getAttribute('data-math') || '';
+        const isBlock = mathEl.classList.contains('math-block') || mathEl.tagName === 'DIV';
+        mathEl.replaceWith(document.createTextNode(isBlock ? `\n$$${tex}$$\n` : `$${tex}$`));
+      }
+      for (const katex of clone.querySelectorAll('.katex-display, .katex')) {
+        if (!katex.parentNode) continue;
+        const annotation = katex.querySelector('annotation[encoding="application/x-tex"]') || katex.querySelector('annotation');
+        if (annotation) {
+          const isBlock = katex.classList.contains('katex-display') || Boolean(katex.closest('.math-block'));
+          const tex = annotation.textContent || '';
+          katex.replaceWith(document.createTextNode(isBlock ? `\n$$${tex}$$\n` : `$${tex}$`));
+        } else {
+          for (const dup of katex.querySelectorAll('.katex-html')) dup.remove();
+        }
+      }
+      for (const math of clone.querySelectorAll('math')) {
+        if (!math.parentNode) continue;
+        const annotation = math.querySelector('annotation[encoding="application/x-tex"]') || math.querySelector('annotation');
+        if (annotation) {
+          math.replaceWith(document.createTextNode(`$${annotation.textContent || ''}$`));
         }
       }
       for (const chrome of clone.querySelectorAll('button, mat-icon, .code-block-decoration, .response-container-header')) {
