@@ -1,0 +1,1020 @@
+'use strict';
+
+// Drives gemini.google.com inside one headless Chromium context per account so
+// Google's own frontend handles processSession (WebChannel), X-Server-Token,
+// X-Goog-Api-Key, SAPISIDHASH, cookie rotation, and file uploads.
+// See README.md for the HTTP and SSE API.
+
+const fs = require('fs');
+const http = require('http');
+const os = require('os');
+const path = require('path');
+const { chromium } = require('playwright-core');
+
+const PORT = Number(process.env.PORT || 8791);
+const BASE = 'https://gemini.google.com';
+const APP_URL = BASE + '/app';
+const DELETE_CHAT_RPC = 'GzXR5e';
+const MAX_REQUEST_BYTES = 48 * 1024 * 1024;
+const PAGE_READY_TIMEOUT_MS = 90000;
+const RESPONSE_START_TIMEOUT_MS = 60000;
+const RESPONSE_TOTAL_TIMEOUT_MS = 10 * 60 * 1000;
+const POLL_INTERVAL_MS = 200;
+const STABLE_TICKS_REQUIRED = 6;
+const SESSION_IDLE_MS = 30 * 60 * 1000;
+const PAUSE_AFTER_MS = 30 * 1000;
+
+const CHALLENGE_URL_PATTERN = /\/sorry\/|captcha|challenge/i;
+const CHALLENGE_TEXT_PATTERN = /unusual traffic|not a robot|verify it's you/i;
+const AUTH_URL_PATTERN = /accounts\.google\.com\/(ServiceLogin|v3\/signin|AccountChooser)/i;
+const MODEL_LIMIT_PATTERN = /reached your limit|limit for this model|try again later|upgrade to|лимит/i;
+const CONVERSATION_ID_PATTERN = /\/app\/([a-zA-Z0-9_-]+)/;
+
+const PROMPT_SELECTORS = [
+  'rich-textarea div[contenteditable="true"]',
+  'div.ql-editor[contenteditable="true"]',
+  'div[contenteditable="true"][role="textbox"]',
+  'textarea[aria-label*="prompt" i]',
+];
+
+const SEND_SELECTORS = [
+  'button[aria-label*="Send" i]',
+  'button[aria-label*="Отправить" i]',
+  'button.send-button',
+];
+
+const STOP_SELECTORS = [
+  'button[aria-label*="Stop" i]',
+  'button[aria-label*="Остановить" i]',
+  'button.stop-button',
+];
+
+const MODE_BUTTON_SELECTORS = [
+  'button[data-test-id="bard-mode-menu-button"]',
+  'bard-mode-switcher button',
+  'button[aria-label*="mode" i]',
+  'button[aria-label*="режим" i]',
+  '[role="button"][aria-label*="mode" i]',
+  '[role="button"][aria-label*="режим" i]',
+  'button[aria-label*="Select mode" i]',
+  'button[aria-label*="Выбор режима" i]',
+  'header button[aria-haspopup="menu"]',
+];
+
+const RESPONSE_SELECTORS = [
+  'message-content .markdown',
+  'model-response message-content',
+  'message-content',
+];
+
+const REASONING_SUBMENU_PATTERN = /thinking level|reasoning level|уровень рассуждений|глубина рассуждений/i;
+const REASONING_LABELS = {
+  low: /\blow\b|низкий/i,
+  medium: /\bmedium\b|средний/i,
+  high: /\bhigh\b|высокий/i,
+};
+const MODEL_ID_PATTERNS = [
+  { id: 'gemini-carbon', match: /\bcarbon\b/i },
+  { id: 'gemini-neon', match: /\bneon\b/i },
+  { id: 'gemini-helium', match: /\bhelium\b/i },
+  { id: 'gemini-auto', match: /\bauto\b|авто/i },
+];
+
+const THOUGHT_SELECTORS = [
+  'model-thoughts',
+  '.thoughts-content',
+  'thoughts-container',
+];
+
+const log = (level, message, fields) =>
+  process.stdout.write(JSON.stringify({ time: new Date().toISOString(), level, message, ...fields }) + '\n');
+
+function hashOf(text) {
+  let hash = 0;
+  for (const character of String(text)) hash = (hash * 31 + character.charCodeAt(0)) >>> 0;
+  return hash.toString(16);
+}
+
+function environmentProxy() {
+  const value = process.env.HTTPS_PROXY || process.env.https_proxy;
+  if (!value) return undefined;
+  const url = new URL(value);
+  const proxy = { server: url.protocol + '//' + url.host };
+  if (url.username) proxy.username = decodeURIComponent(url.username);
+  if (url.password) proxy.password = decodeURIComponent(url.password);
+  return proxy;
+}
+
+let browserPromise = null;
+const sessions = new Map();
+
+function launchBrowser() {
+  if (browserPromise) return browserPromise;
+  const proxy = environmentProxy();
+  browserPromise = chromium
+    .launch({
+      headless: true,
+      proxy,
+      args: ['--disable-blink-features=AutomationControlled', '--disable-dev-shm-usage'],
+      ignoreDefaultArgs: [
+        '--disable-background-timer-throttling',
+        '--disable-renderer-backgrounding',
+        '--disable-backgrounding-occluded-windows',
+      ],
+    })
+    .then(
+      (browser) => {
+        browser.on('disconnected', () => {
+          log('warn', 'browser disconnected', {});
+          browserPromise = null;
+          sessions.clear();
+        });
+        log('info', 'browser started', { proxy: Boolean(proxy) });
+        return browser;
+      },
+      (error) => {
+        browserPromise = null;
+        throw error;
+      },
+    );
+  return browserPromise;
+}
+
+// Track dedicated workers so pausing an idle page pauses workers too.
+async function trackWorkers(current) {
+  current.cdp.on('Target.attachedToTarget', (event) => {
+    if (event.targetInfo.type !== 'worker') return;
+    current.workers.add(event.sessionId);
+    if (current.paused) pauseWorker(current, event.sessionId);
+  });
+  current.cdp.on('Target.detachedFromTarget', (event) => current.workers.delete(event.sessionId));
+  await current.cdp.send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: false });
+}
+
+let nextWorkerMessage = 0;
+
+function sendToWorker(current, sessionId, method) {
+  const message = JSON.stringify({ id: ++nextWorkerMessage, method });
+  return current.cdp.send('Target.sendMessageToTarget', { sessionId, message });
+}
+
+function pauseWorker(current, sessionId) {
+  sendToWorker(current, sessionId, 'Debugger.enable')
+    .then(() => sendToWorker(current, sessionId, 'Debugger.pause'))
+    .catch((error) => {
+      if (current.workers.has(sessionId)) log('warn', 'worker pause failed', { error: String(error && error.message) });
+    });
+}
+
+function schedulePause(current) {
+  clearTimeout(current.pauseTimer);
+  current.pauseTimer = setTimeout(() => {
+    if (current.retired || current.busy || current.paused) return;
+    current.paused = true;
+    for (const sessionId of current.workers) pauseWorker(current, sessionId);
+    current.cdp
+      .send('Debugger.enable')
+      .then(() => current.cdp.send('Debugger.pause'))
+      .catch((error) => {
+        current.paused = false;
+        log('warn', 'session pause failed', { error: String(error && error.message) });
+      });
+  }, PAUSE_AFTER_MS);
+  current.pauseTimer.unref();
+}
+
+async function resume(current) {
+  clearTimeout(current.pauseTimer);
+  if (!current.paused) return;
+  current.paused = false;
+  const workers = [...current.workers].map((sessionId) =>
+    sendToWorker(current, sessionId, 'Debugger.disable').catch((error) => {
+      if (current.workers.has(sessionId)) throw error;
+    }),
+  );
+  await Promise.all([current.cdp.send('Debugger.disable'), ...workers]);
+}
+
+function retireSession(account, current, reason) {
+  const entry = sessions.get(account);
+  if (entry && entry.session === current) sessions.delete(account);
+  if (current.retired) return;
+  current.retired = true;
+  clearTimeout(current.pauseTimer);
+  log('info', 'session retired', { account_hash: hashOf(account), reason });
+  if (!current.busy) {
+    current.context.close().catch((error) => log('warn', 'session close failed', { error: String(error && error.message) }));
+  }
+}
+
+setInterval(() => {
+  const now = Date.now();
+  for (const [account, entry] of sessions) {
+    if (entry.session && !entry.session.busy && now - entry.lastUsed > SESSION_IDLE_MS) {
+      retireSession(account, entry.session, 'idle');
+    }
+  }
+}, 60000).unref();
+
+function normalizeCookies(rawCookies) {
+  if (!Array.isArray(rawCookies)) return [];
+  const normalized = [];
+  for (const cookie of rawCookies) {
+    if (!cookie || typeof cookie.name !== 'string' || typeof cookie.value !== 'string') continue;
+    if (cookie.name === '' || cookie.value === '') continue;
+    if (cookie.name.startsWith('__Host-')) {
+      normalized.push({
+        name: cookie.name,
+        value: cookie.value,
+        url: APP_URL,
+        secure: true,
+        httpOnly: Boolean(cookie.http_only || cookie.httpOnly),
+      });
+      continue;
+    }
+    const domain = typeof cookie.domain === 'string' && cookie.domain !== '' ? cookie.domain : '.google.com';
+    normalized.push({
+      name: cookie.name,
+      value: cookie.value,
+      domain,
+      path: typeof cookie.path === 'string' && cookie.path !== '' ? cookie.path : '/',
+      secure: cookie.secure !== false,
+      httpOnly: Boolean(cookie.http_only || cookie.httpOnly),
+      sameSite: 'None',
+    });
+  }
+  return normalized;
+}
+
+function exportCookies(cookies) {
+  return cookies
+    .filter((cookie) => cookie && cookie.domain && cookie.domain.includes('google.com'))
+    .map((cookie) => ({
+      name: cookie.name,
+      value: cookie.value,
+      domain: cookie.domain,
+      path: cookie.path || '/',
+      expires: typeof cookie.expires === 'number' && cookie.expires > 0 ? Math.floor(cookie.expires) : undefined,
+      secure: Boolean(cookie.secure),
+      http_only: Boolean(cookie.httpOnly),
+    }));
+}
+
+async function openSession(account, cookies) {
+  const browser = await launchBrowser();
+  const context = await browser.newContext({ locale: 'en-US', viewport: { width: 1366, height: 900 } });
+  try {
+    const normalized = normalizeCookies(cookies);
+    if (normalized.length > 0) {
+      await context.addCookies(normalized);
+    }
+    const page = await context.newPage();
+    await page.goto(APP_URL, { waitUntil: 'domcontentloaded', timeout: PAGE_READY_TIMEOUT_MS });
+    const cdp = await context.newCDPSession(page);
+    const opened = {
+      context,
+      page,
+      cdp,
+      workers: new Set(),
+      retired: false,
+      paused: false,
+      pauseTimer: null,
+      busy: false,
+      fresh: true,
+      queue: Promise.resolve(),
+      psidHash: psidHashOf(normalized),
+    };
+    await trackWorkers(opened);
+    log('info', 'session opened', { account_hash: hashOf(account), cookies: normalized.length });
+    schedulePause(opened);
+    return opened;
+  } catch (error) {
+    await context.close().catch(() => {});
+    throw error;
+  }
+}
+
+function psidHashOf(cookies) {
+  const psid = cookies.find((cookie) => cookie.name === '__Secure-1PSID');
+  return psid ? hashOf(psid.value) : '';
+}
+
+async function withSession(account, cookies, task) {
+  const normalized = normalizeCookies(cookies);
+  const incomingPsid = psidHashOf(normalized);
+  let entry = sessions.get(account);
+  // Only replace a warm page when the account's primary __Secure-1PSID changed;
+  // rotating cookies inside Chromium should keep the existing page alive.
+  if (entry && entry.session && incomingPsid !== '' && entry.session.psidHash !== incomingPsid) {
+    retireSession(account, entry.session, 'psid_changed');
+    entry = undefined;
+  }
+  if (!entry) {
+    entry = { ready: openSession(account, cookies), lastUsed: Date.now(), session: null };
+    sessions.set(account, entry);
+    entry.ready.then(
+      (opened) => { entry.session = opened; },
+      () => { if (sessions.get(account) === entry) sessions.delete(account); },
+    );
+  }
+  entry.lastUsed = Date.now();
+  const current = await entry.ready;
+  // Serialize DOM operations per account so concurrent requests never interleave.
+  const run = entry.session
+    ? current.queue.then(async () => {
+        current.busy = true;
+        try {
+          await resume(current);
+          return await task(current);
+        } finally {
+          current.busy = false;
+          entry.lastUsed = Date.now();
+          if (current.retired) {
+            current.context.close().catch(() => {});
+          } else {
+            schedulePause(current);
+          }
+        }
+      })
+    : task(current);
+  current.queue = run.catch(() => {});
+  return run;
+}
+
+async function inspectAuthState(page) {
+  const url = page.url();
+  if (AUTH_URL_PATTERN.test(url)) {
+    log('warn', 'auth check redirected', { url: url.split('?')[0] });
+    return { status: 'auth_required', detail: 'redirected to Google sign-in' };
+  }
+  const info = await page.evaluate(() => {
+    const wiz = window.WIZ_global_data || {};
+    const hasToken = typeof wiz.SNlM0e === 'string' && wiz.SNlM0e.length > 0;
+    const text = document.body ? document.body.innerText : '';
+    const buttons = [...document.querySelectorAll('a, button')];
+    const visibleSignIn = buttons.some((element) => {
+      if (element.offsetParent === null) return false;
+      const label = (element.textContent || '').trim().toLowerCase();
+      return label === 'sign in' || label === 'войти';
+    });
+    return { hasToken, text, visibleSignIn };
+  }).catch(() => ({ hasToken: false, text: '', visibleSignIn: false }));
+  if (CHALLENGE_URL_PATTERN.test(url) || CHALLENGE_TEXT_PATTERN.test(info.text)) {
+    return { status: 'risk_challenge', detail: 'Google showed a traffic check' };
+  }
+  if (!info.hasToken && info.visibleSignIn) {
+    log('warn', 'auth check failed', { url: url.split('?')[0], has_token: info.hasToken, visible_sign_in: info.visibleSignIn });
+    return { status: 'auth_required', detail: 'Gemini page is not signed in' };
+  }
+  return { status: 'ok', detail: '' };
+}
+
+async function waitForPromptBox(page, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const state = await inspectAuthState(page);
+    if (state.status !== 'ok') return { element: null, state };
+    for (const selector of PROMPT_SELECTORS) {
+      const handle = await page.$(selector);
+      if (handle) {
+        const visible = await handle.isVisible().catch(() => false);
+        if (visible) return { element: handle, state };
+      }
+    }
+    await page.waitForTimeout(250);
+  }
+  return { element: null, state: { status: 'timeout', detail: 'Gemini prompt input did not appear' } };
+}
+
+function mapModelId(text) {
+  for (const entry of MODEL_ID_PATTERNS) {
+    if (entry.match.test(text)) return entry.id;
+  }
+  return null;
+}
+
+function normalizeEffort(effort) {
+  if (!effort || typeof effort !== 'string') return '';
+  const value = effort.trim().toLowerCase();
+  if (value === 'none' || value === 'minimal' || value === 'low') return 'low';
+  if (value === 'medium') return 'medium';
+  if (value === 'high' || value === 'xhigh') return 'high';
+  return '';
+}
+
+async function openModeMenu(page) {
+  const deadline = Date.now() + 8000;
+  while (Date.now() < deadline) {
+    for (const selector of MODE_BUTTON_SELECTORS) {
+      const button = await page.$(selector);
+      if (!button || !(await button.isVisible().catch(() => false))) continue;
+      await button.click().catch(() => {});
+      await page.waitForTimeout(450);
+      const hasMenu = await page.evaluate(() => Boolean(document.querySelector('[role="menu"], [role="listbox"], .mat-mdc-menu-panel'))).catch(() => false);
+      if (hasMenu) {
+        log('info', 'mode menu opened', { selector });
+        return true;
+      }
+    }
+    await page.waitForTimeout(400);
+  }
+  const fallback = await page.evaluate(() => {
+    const nodes = [...document.querySelectorAll('button, [role="button"]')];
+    return nodes
+      .filter((element) => element.offsetParent !== null)
+      .map((element) => ({
+        tag: element.tagName,
+        text: (element.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 60),
+        aria: (element.getAttribute('aria-label') || '').slice(0, 80),
+        testid: element.getAttribute('data-test-id') || '',
+        haspopup: element.getAttribute('aria-haspopup') || '',
+      }))
+      .slice(0, 25);
+  }).catch(() => []);
+  log('warn', 'mode menu not opened', { url: page.url().split('?')[0], candidates: fallback });
+  return false;
+}
+
+async function readMenuItems(page) {
+  return page.evaluate(() => {
+    const nodes = [...document.querySelectorAll('[role="menu"] [role="menuitem"], [role="menu"] [role="menuitemradio"], [role="listbox"] [role="option"], .mat-mdc-menu-panel button, .mat-mdc-menu-panel [role="menuitem"]')];
+    return nodes.map((node) => {
+      const text = (node.textContent || '').replace(/\s+/g, ' ').trim();
+      const ariaDisabled = node.getAttribute('aria-disabled') === 'true' || node.hasAttribute('disabled');
+      const hasLock = Boolean(
+        node.querySelector('mat-icon[fonticon="lock"], mat-icon[data-mat-icon-name="lock"], [aria-label*="lock" i], [aria-label*="Upgrade" i]')
+        || [...node.querySelectorAll('mat-icon, span.google-symbols, span.material-icons')].some((icon) => (icon.textContent || '').trim().toLowerCase() === 'lock'),
+      );
+      const hasSubmenu = node.getAttribute('aria-haspopup') === 'menu' || node.getAttribute('aria-expanded') !== null;
+      return { text, locked: ariaDisabled || hasLock, hasSubmenu, tag: node.tagName, role: node.getAttribute('role') || '' };
+    });
+  }).catch(() => []);
+}
+
+async function readModels(page) {
+  const opened = await openModeMenu(page);
+  if (!opened) return { models: ['gemini-auto'], hasReasoning: false, tier: 'free' };
+  const items = await readMenuItems(page);
+  await page.keyboard.press('Escape').catch(() => {});
+  const models = [];
+  let hasReasoning = false;
+  for (const item of items) {
+    if (REASONING_SUBMENU_PATTERN.test(item.text) || item.hasSubmenu) {
+      if (REASONING_SUBMENU_PATTERN.test(item.text)) hasReasoning = true;
+      continue;
+    }
+    if (item.locked) continue;
+    const id = mapModelId(item.text);
+    if (id && !models.includes(id)) models.push(id);
+  }
+  log('info', 'models discovered', { items, models, has_reasoning: hasReasoning });
+  if (models.length === 0) models.push('gemini-auto');
+  const paid = models.some((id) => id !== 'gemini-auto');
+  return { models, hasReasoning, tier: paid ? 'subscription' : 'free' };
+}
+
+async function selectModel(page, wantedModel) {
+  if (!wantedModel || typeof wantedModel !== 'string') return;
+  const entry = MODEL_ID_PATTERNS.find((candidate) => candidate.id === wantedModel.trim().toLowerCase());
+  const pattern = entry ? entry.match.source : wantedModel.trim();
+  const opened = await openModeMenu(page);
+  if (!opened) return;
+  const result = await page.evaluate(({ source, submenuSource }) => {
+    const regex = new RegExp(source, 'i');
+    const submenuRegex = new RegExp(submenuSource, 'i');
+    const nodes = [...document.querySelectorAll('[role="menu"] [role="menuitem"], [role="menu"] [role="menuitemradio"], [role="listbox"] [role="option"]')];
+    for (const node of nodes) {
+      const text = (node.textContent || '').replace(/\s+/g, ' ').trim();
+      if (submenuRegex.test(text) || !regex.test(text)) continue;
+      const ariaDisabled = node.getAttribute('aria-disabled') === 'true' || node.hasAttribute('disabled');
+      const hasLock = Boolean(
+        node.querySelector('mat-icon[fonticon="lock"], mat-icon[data-mat-icon-name="lock"], [aria-label*="lock" i], [aria-label*="Upgrade" i]')
+        || [...node.querySelectorAll('mat-icon, span.google-symbols, span.material-icons')].some((icon) => (icon.textContent || '').trim().toLowerCase() === 'lock'),
+      );
+      if (ariaDisabled || hasLock) return 'locked';
+      node.click();
+      return 'selected';
+    }
+    return 'missing';
+  }, { source: pattern, submenuSource: REASONING_SUBMENU_PATTERN.source }).catch(() => 'missing');
+  if (result !== 'selected') await page.keyboard.press('Escape').catch(() => {});
+  await page.waitForTimeout(200);
+  if (result === 'locked') {
+    throw Object.assign(new Error(`Model ${wantedModel} requires a higher Gemini plan`), { code: 'model_limit', status: 403 });
+  }
+}
+
+async function selectReasoningEffort(page, effort) {
+  const normalized = normalizeEffort(effort);
+  if (!normalized) return;
+  const targetPattern = REASONING_LABELS[normalized];
+  if (!targetPattern) return;
+  const opened = await openModeMenu(page);
+  if (!opened) return;
+  const triggerOpened = await page.evaluate((submenuSource) => {
+    const regex = new RegExp(submenuSource, 'i');
+    const nodes = [...document.querySelectorAll('[role="menu"] [role="menuitem"], [role="menu"] [role="menuitemradio"], [role="menu"] button')];
+    for (const node of nodes) {
+      const text = (node.textContent || '').replace(/\s+/g, ' ').trim();
+      if (regex.test(text)) {
+        node.click();
+        return true;
+      }
+    }
+    return false;
+  }, REASONING_SUBMENU_PATTERN.source).catch(() => false);
+  if (!triggerOpened) {
+    await page.keyboard.press('Escape').catch(() => {});
+    return;
+  }
+  await page.waitForTimeout(250);
+  const picked = await page.evaluate((labelSource) => {
+    const regex = new RegExp(labelSource, 'i');
+    const nodes = [...document.querySelectorAll('[role="menu"] [role="menuitem"], [role="menu"] [role="menuitemradio"], [role="listbox"] [role="option"]')];
+    for (const node of nodes) {
+      const text = (node.textContent || '').replace(/\s+/g, ' ').trim();
+      if (regex.test(text)) {
+        node.click();
+        return true;
+      }
+    }
+    return false;
+  }, targetPattern.source).catch(() => false);
+  if (!picked) await page.keyboard.press('Escape').catch(() => {});
+  await page.waitForTimeout(200);
+}
+
+async function attachFiles(page, attachments) {
+  if (!Array.isArray(attachments) || attachments.length === 0) return () => {};
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-egress-'));
+  const filePaths = [];
+  for (let i = 0; i < attachments.length; i++) {
+    const item = attachments[i];
+    if (!item || typeof item.data_base64 !== 'string') continue;
+    const safeName = path.basename(typeof item.filename === 'string' && item.filename ? item.filename : `file_${i}.bin`);
+    const target = path.join(directory, safeName);
+    fs.writeFileSync(target, Buffer.from(item.data_base64, 'base64'));
+    filePaths.push(target);
+  }
+  const cleanup = () => {
+    fs.rmSync(directory, { recursive: true, force: true });
+  };
+  if (filePaths.length === 0) return cleanup;
+  let input = await page.$('input[type="file"]');
+  if (!input) {
+    const uploadButton = await page.$('button[aria-label*="Upload" i], button[aria-label*="Add" i], button[aria-label*="Добавить" i], button[aria-label*="Загрузить" i]');
+    if (uploadButton) {
+      await uploadButton.click().catch(() => {});
+      await page.waitForTimeout(300);
+      input = await page.$('input[type="file"]');
+    }
+  }
+  if (!input) {
+    cleanup();
+    throw Object.assign(new Error('Gemini upload input not found'), { code: 'generation_failed', status: 502 });
+  }
+  await input.setInputFiles(filePaths);
+  // Give the Gemini UI time to finish staging attachments before submitting.
+  await page.waitForTimeout(1500);
+  return cleanup;
+}
+
+async function snapshotResponses(page) {
+  return page.evaluate(({ responseSelectors, thoughtSelectors }) => {
+    const extractMarkdown = (root, dropLastCodeBlock) => {
+      if (!root) return '';
+      const clone = root.cloneNode(true);
+      const codeBlocks = [...clone.querySelectorAll('code-block')];
+      if (dropLastCodeBlock && codeBlocks.length > 0) {
+        const lastBlock = codeBlocks[codeBlocks.length - 1];
+        let cursor = lastBlock;
+        while (cursor && cursor !== clone) {
+          let next = cursor.nextSibling;
+          while (next) {
+            const toRemove = next;
+            next = next.nextSibling;
+            toRemove.remove();
+          }
+          cursor = cursor.parentNode;
+        }
+        lastBlock.remove();
+      } else {
+        for (const block of codeBlocks) {
+          const code = block.querySelector('code') || block.querySelector('pre');
+          const header = block.querySelector('.code-block-decoration');
+          let lang = '';
+          if (header) {
+            const candidate = (header.textContent || '').trim().toLowerCase().split(/\s+/)[0] || '';
+            if (/^[a-z0-9_+#.-]{1,20}$/.test(candidate)) lang = candidate;
+          }
+          const body = (code ? (code.textContent || '') : '').replace(/\n+$/, '');
+          block.replaceWith(document.createTextNode(`\n\`\`\`${lang}\n${body}\n\`\`\`\n`));
+        }
+      }
+      const pres = [...clone.querySelectorAll('pre')];
+      if (dropLastCodeBlock && codeBlocks.length === 0 && pres.length > 0) {
+        const lastPre = pres[pres.length - 1];
+        let cursor = lastPre;
+        while (cursor && cursor !== clone) {
+          let next = cursor.nextSibling;
+          while (next) {
+            const toRemove = next;
+            next = next.nextSibling;
+            toRemove.remove();
+          }
+          cursor = cursor.parentNode;
+        }
+        lastPre.remove();
+      } else {
+        for (const pre of pres) {
+          const code = pre.querySelector('code');
+          const body = (code ? (code.textContent || '') : (pre.textContent || '')).replace(/\n+$/, '');
+          pre.replaceWith(document.createTextNode(`\n\`\`\`\n${body}\n\`\`\`\n`));
+        }
+      }
+      for (const chrome of clone.querySelectorAll('button, mat-icon, .code-block-decoration, .response-container-header')) {
+        chrome.remove();
+      }
+      for (const br of clone.querySelectorAll('br')) {
+        br.replaceWith(document.createTextNode('\n'));
+      }
+      for (const block of clone.querySelectorAll('p, div, li, h1, h2, h3, h4, h5, h6, tr, blockquote')) {
+        block.appendChild(document.createTextNode('\n'));
+      }
+      return (clone.textContent || '').replace(/\r\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+    };
+
+    let nodes = [];
+    for (const selector of responseSelectors) {
+      const found = [...document.querySelectorAll(selector)];
+      if (found.length > 0) {
+        nodes = found;
+        break;
+      }
+    }
+    let thoughtNodes = [];
+    for (const selector of thoughtSelectors) {
+      const found = [...document.querySelectorAll(selector)];
+      if (found.length > 0) {
+        thoughtNodes = found;
+        break;
+      }
+    }
+    const last = nodes.length > 0 ? nodes[nodes.length - 1] : null;
+    const lastThought = thoughtNodes.length > 0 ? thoughtNodes[thoughtNodes.length - 1] : null;
+    const hasCodeBlock = last ? Boolean(last.querySelector('code-block, pre')) : false;
+    return {
+      count: nodes.length,
+      text: last ? extractMarkdown(last, false) : '',
+      textBeforeCode: last && hasCodeBlock ? extractMarkdown(last, true) : '',
+      hasCodeBlock,
+      thought: lastThought ? (lastThought.innerText || '') : '',
+      url: location.href,
+    };
+  }, { responseSelectors: RESPONSE_SELECTORS, thoughtSelectors: THOUGHT_SELECTORS });
+}
+
+async function isGenerating(page) {
+  return page.evaluate((selectors) => {
+    for (const selector of selectors) {
+      const button = document.querySelector(selector);
+      if (button && button.offsetParent !== null) return true;
+    }
+    return false;
+  }, STOP_SELECTORS).catch(() => false);
+}
+
+async function submitPrompt(page, prompt) {
+  let promptBox = null;
+  for (const selector of PROMPT_SELECTORS) {
+    const handle = await page.$(selector);
+    if (handle && (await handle.isVisible().catch(() => false))) {
+      promptBox = handle;
+      break;
+    }
+  }
+  if (!promptBox) {
+    const retry = await waitForPromptBox(page, 10000);
+    if (!retry.element) {
+      throw Object.assign(new Error(retry.state.detail || 'Gemini prompt input disappeared'), { code: retry.state.status, status: 504 });
+    }
+    promptBox = retry.element;
+  }
+  await promptBox.click();
+  // insertText avoids slow per-character typing and preserves newlines safely.
+  await page.keyboard.insertText(prompt);
+  await page.waitForTimeout(150);
+  for (const selector of SEND_SELECTORS) {
+    const button = await page.$(selector);
+    if (!button) continue;
+    const visible = await button.isVisible().catch(() => false);
+    const disabled = await button.isDisabled().catch(() => true);
+    if (visible && !disabled) {
+      await button.click();
+      return;
+    }
+  }
+  await page.keyboard.press('Enter');
+}
+
+function sendError(response, status, code, message) {
+  if (response.headersSent) {
+    response.write(`event: error\ndata: ${JSON.stringify({ code, message })}\n\n`);
+    response.end();
+    return;
+  }
+  response.writeHead(status, { 'content-type': 'application/json', 'x-egress-error': code });
+  response.end(JSON.stringify({ error: { code, message } }));
+}
+
+function sendSSE(response, event, payload) {
+  if (response.writableEnded || response.destroyed) return;
+  response.write(`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`);
+}
+
+function readJsonBody(request, response, handler) {
+  const parts = [];
+  let size = 0;
+  request.on('data', (part) => {
+    size += part.length;
+    if (size > MAX_REQUEST_BYTES) {
+      sendError(response, 413, 'too_large', 'request body too large');
+      request.destroy();
+      return;
+    }
+    parts.push(part);
+  });
+  request.on('end', () => {
+    if (response.headersSent) return;
+    let body;
+    try {
+      body = JSON.parse(Buffer.concat(parts).toString('utf8'));
+    } catch {
+      sendError(response, 400, 'bad_request', 'body is not JSON');
+      return;
+    }
+    handler(body).catch((error) => {
+      const code = error && error.code ? error.code : 'internal';
+      const status = error && error.status ? error.status : 500;
+      log('error', 'request handler failed', { code, error: String(error && error.message) });
+      sendError(response, status, code, String((error && error.message) || error));
+    });
+  });
+}
+
+async function handleVerify(response, input) {
+  const account = typeof input.account === 'string' ? input.account : '';
+  if (!account) {
+    sendError(response, 400, 'bad_request', 'account is required');
+    return;
+  }
+  await withSession(account, input.cookies, async (current) => {
+    const page = current.page;
+    if (!current.fresh) {
+      await page.goto(APP_URL, { waitUntil: 'domcontentloaded', timeout: PAGE_READY_TIMEOUT_MS });
+    }
+    current.fresh = false;
+    const ready = await waitForPromptBox(page, 25000);
+    if (!ready.element) {
+      const status = ready.state.status === 'auth_required' ? 401 : ready.state.status === 'risk_challenge' ? 429 : 504;
+      if (ready.state.status !== 'ok') retireSession(account, current, ready.state.status);
+      sendError(response, status, ready.state.status, ready.state.detail);
+      return;
+    }
+    const discovered = await readModels(page);
+    const cookies = exportCookies(await current.context.cookies());
+    response.writeHead(200, { 'content-type': 'application/json' });
+    response.end(JSON.stringify({ signed_in: true, models: discovered.models, tier: discovered.tier, cookies }));
+  });
+}
+
+async function handleChat(response, input) {
+  const account = typeof input.account === 'string' ? input.account : '';
+  const prompt = typeof input.prompt === 'string' ? input.prompt : '';
+  if (!account || (!prompt && (!Array.isArray(input.attachments) || input.attachments.length === 0))) {
+    sendError(response, 400, 'bad_request', 'account and prompt are required');
+    return;
+  }
+  let clientClosed = false;
+  response.on('close', () => { clientClosed = true; });
+
+  await withSession(account, input.cookies, async (current) => {
+    const page = current.page;
+    const targetUrl = typeof input.conversation_url === 'string' && input.conversation_url.startsWith(BASE + '/app/')
+      ? input.conversation_url
+      : APP_URL;
+    if (current.dirty || (!current.fresh && page.url() !== targetUrl) || (targetUrl !== APP_URL && page.url() !== targetUrl)) {
+      for (let attempt = 0; ; attempt++) {
+        try {
+          await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: PAGE_READY_TIMEOUT_MS });
+          break;
+        } catch (err) {
+          if (attempt >= 2 || !/ERR_ABORTED|detached/i.test(String(err && err.message))) throw err;
+          await new Promise((resolve) => setTimeout(resolve, 800));
+        }
+      }
+      current.dirty = false;
+      current.selectedModel = '';
+      current.selectedEffort = '';
+    }
+    current.fresh = false;
+    const ready = await waitForPromptBox(page, 30000);
+    if (!ready.element) {
+      const status = ready.state.status === 'auth_required' ? 401 : ready.state.status === 'risk_challenge' ? 429 : 504;
+      retireSession(account, current, ready.state.status);
+      sendError(response, status, ready.state.status, ready.state.detail);
+      return;
+    }
+    if (input.model && current.selectedModel !== input.model) {
+      await selectModel(page, input.model);
+      current.selectedModel = input.model;
+    }
+    if (input.reasoning_effort && current.selectedEffort !== input.reasoning_effort) {
+      await selectReasoningEffort(page, input.reasoning_effort);
+      current.selectedEffort = input.reasoning_effort;
+    }
+    const cleanupFiles = await attachFiles(page, input.attachments);
+    const before = await snapshotResponses(page);
+    try {
+      await submitPrompt(page, prompt);
+    } finally {
+      cleanupFiles();
+    }
+
+    response.writeHead(200, {
+      'content-type': 'text/event-stream; charset=utf-8',
+      'cache-control': 'no-cache',
+      connection: 'keep-alive',
+    });
+
+    let sentText = '';
+    let sentThought = '';
+    let lastSnapText = '';
+    let lastConversationUrl = '';
+    let started = false;
+    let stableTicks = 0;
+    const startTime = Date.now();
+    const deadline = startTime + RESPONSE_TOTAL_TIMEOUT_MS;
+
+    const emitTail = (candidate) => {
+      if (candidate && candidate.length > sentText.length && candidate.startsWith(sentText)) {
+        sendSSE(response, 'content', { delta: candidate.slice(sentText.length) });
+        sentText = candidate;
+      }
+    };
+
+    while (!clientClosed && Date.now() < deadline) {
+      await page.waitForTimeout(POLL_INTERVAL_MS);
+      const snap = await snapshotResponses(page);
+      const generating = await isGenerating(page);
+
+      if (snap.url && snap.url !== lastConversationUrl && CONVERSATION_ID_PATTERN.test(snap.url)) {
+        lastConversationUrl = snap.url;
+        const match = CONVERSATION_ID_PATTERN.exec(snap.url);
+        if (match) sendSSE(response, 'meta', { conversation_url: snap.url, conversation_id: match[1] });
+      }
+
+      if (snap.count > before.count) {
+        if (snap.thought && snap.thought.length > sentThought.length && snap.thought.startsWith(sentThought)) {
+          sendSSE(response, 'reasoning', { delta: snap.thought.slice(sentThought.length) });
+          sentThought = snap.thought;
+          started = true;
+        }
+        if (snap.text !== lastSnapText) {
+          lastSnapText = snap.text;
+          stableTicks = 0;
+          if (snap.text) started = true;
+        } else if (started && !generating) {
+          stableTicks += 1;
+        }
+        // Hold back an in-progress code block until generation stops so syntax
+        // highlighting and DOM mutations cannot break append-only SSE deltas.
+        const candidate = generating && snap.hasCodeBlock ? snap.textBeforeCode : snap.text;
+        if (candidate && candidate.length > sentText.length && candidate.startsWith(sentText)) {
+          emitTail(candidate);
+          started = true;
+          stableTicks = 0;
+        }
+      }
+
+      if (!started && Date.now() - startTime > RESPONSE_START_TIMEOUT_MS) {
+        const authState = await inspectAuthState(page);
+        if (authState.status !== 'ok') {
+          retireSession(account, current, authState.status);
+          sendSSE(response, 'error', { code: authState.status, message: authState.detail });
+          response.end();
+          return;
+        }
+        const pageText = await page.evaluate(() => (document.body ? document.body.innerText : '')).catch(() => '');
+        if (MODEL_LIMIT_PATTERN.test(pageText)) {
+          sendSSE(response, 'error', { code: 'model_limit', message: 'Gemini reached the limit of this model' });
+          response.end();
+          return;
+        }
+        sendSSE(response, 'error', { code: 'timeout', message: 'Gemini did not start answering in time' });
+        response.end();
+        return;
+      }
+
+      if (started && !generating && stableTicks >= STABLE_TICKS_REQUIRED) {
+        emitTail(snap.text);
+        if (snap.text && !snap.text.startsWith(sentText)) {
+          log('warn', 'response text diverged from streamed prefix', { sent_len: sentText.length, final_len: snap.text.length });
+        }
+        const cookies = exportCookies(await current.context.cookies());
+        sendSSE(response, 'done', { finished: true, cookies });
+        response.end();
+        return;
+      }
+    }
+
+    if (clientClosed) {
+      current.dirty = true;
+      return;
+    }
+    current.dirty = true;
+    sendSSE(response, 'error', { code: 'timeout', message: 'Gemini response timed out' });
+    response.end();
+  });
+}
+
+async function deleteConversationInPage(page, conversationId) {
+  return page.evaluate(async ({ rpcId, id }) => {
+    const wiz = window.WIZ_global_data || {};
+    const at = wiz.SNlM0e;
+    const bl = wiz.cfb2h;
+    const fsid = wiz.FdrFJe;
+    if (!at) return { ok: false, status: 0, error: 'missing SNlM0e' };
+    const query = new URLSearchParams({
+      rpcids: rpcId,
+      'source-path': '/app',
+      bl: bl || '',
+      'f.sid': fsid || '',
+      hl: 'en',
+      _reqid: String(Math.floor(100000 + Math.random() * 900000)),
+      rt: 'c',
+    });
+    const inner = JSON.stringify([[[rpcId, JSON.stringify([id]), null, 'generic']]]);
+    const body = new URLSearchParams({ 'f.req': inner, at });
+    const result = await fetch('/_/BardChatUi/data/batchexecute?' + query.toString(), {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded;charset=UTF-8', 'x-same-domain': '1' },
+      body,
+      credentials: 'include',
+    });
+    return { ok: result.ok, status: result.status };
+  }, { rpcId: DELETE_CHAT_RPC, id: conversationId });
+}
+
+async function handleDelete(response, input) {
+  const account = typeof input.account === 'string' ? input.account : '';
+  const conversationId = typeof input.conversation_id === 'string' ? input.conversation_id : '';
+  if (!account || !conversationId) {
+    sendError(response, 400, 'bad_request', 'account and conversation_id are required');
+    return;
+  }
+  if (input.detach === true) {
+    response.writeHead(202, { 'content-type': 'application/json' });
+    response.end('{"status":"accepted"}');
+    withSession(account, input.cookies, async (current) => {
+      const result = await deleteConversationInPage(current.page, conversationId);
+      if (!result.ok) log('warn', 'detached delete failed', { account_hash: hashOf(account), ...result });
+    }).catch((error) => log('warn', 'detached delete error', { account_hash: hashOf(account), error: String(error && error.message) }));
+    return;
+  }
+  const result = await withSession(account, input.cookies, (current) => deleteConversationInPage(current.page, conversationId));
+  response.writeHead(result.ok ? 200 : 502, { 'content-type': 'application/json' });
+  response.end(JSON.stringify(result));
+}
+
+const server = http.createServer((request, response) => {
+  if (request.method === 'GET' && request.url === '/health') {
+    launchBrowser().then(
+      () => {
+        response.writeHead(200, { 'content-type': 'application/json' });
+        response.end('{"status":"ok"}');
+      },
+      (error) => sendError(response, 503, 'browser_unavailable', String(error && error.message)),
+    );
+    return;
+  }
+  if (request.method !== 'POST') {
+    sendError(response, 404, 'not_found', 'unknown route');
+    return;
+  }
+  if (request.url === '/verify') return readJsonBody(request, response, (body) => handleVerify(response, body));
+  if (request.url === '/chat') return readJsonBody(request, response, (body) => handleChat(response, body));
+  if (request.url === '/delete') return readJsonBody(request, response, (body) => handleDelete(response, body));
+  sendError(response, 404, 'not_found', 'unknown route');
+});
+
+server.listen(PORT, '0.0.0.0', () => log('info', 'listening', { port: PORT }));
+launchBrowser().catch((error) => log('error', 'browser failed to start', { error: String(error && error.message) }));
+
+const shutdown = async () => {
+  server.close();
+  if (browserPromise) await browserPromise.then((browser) => browser.close()).catch(() => {});
+  process.exit(0);
+};
+process.on('SIGTERM', shutdown);
+process.on('SIGINT', shutdown);
