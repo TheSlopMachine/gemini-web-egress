@@ -353,6 +353,12 @@ async function withSession(account, cookies, task, options = {}) {
   // Always serialize DOM operations through current.queue so even the very
   // first request marks the session busy and never hits the idle pause timer.
   const run = current.queue.then(async () => {
+    if (current.retired) {
+      if (options.retried) {
+        throw Object.assign(new Error('Gemini session closed before request started'), { code: 'session_closed', status: 503 });
+      }
+      return withSession(account, cookies, task, { ...options, retried: true });
+    }
     current.busy = true;
     try {
       await resume(current);
@@ -396,9 +402,20 @@ async function inspectAuthState(page) {
   }
   if (info.visibleSignIn || (!info.hasToken && info.visibleLangSelector)) {
     log('warn', 'auth check failed', { url: url.split('?')[0], has_token: info.hasToken, visible_sign_in: info.visibleSignIn, visible_lang_selector: info.visibleLangSelector });
-    return { status: 'auth_required', detail: 'Gemini page is not signed in' };
+    return { status: 'auth_required', detail: 'Gemini page is not signed in', hasToken: info.hasToken };
   }
-  return { status: 'ok', detail: '' };
+  return { status: 'ok', detail: '', hasToken: info.hasToken };
+}
+
+async function waitForSignedIn(page, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const state = await inspectAuthState(page);
+    if (state.status !== 'ok') return { ok: false, state, method: '' };
+    if (state.hasToken) return { ok: true, state, method: 'wiz_token' };
+    await page.waitForTimeout(250);
+  }
+  return { ok: false, state: { status: 'auth_required', detail: 'Gemini page is not signed in' }, method: '' };
 }
 
 async function waitForPromptBox(page, timeoutMs) {
@@ -942,16 +959,34 @@ async function handleVerify(response, input) {
   }
   const discoverModels = input.discover_models !== false;
   const fresh = input.fresh === true;
+  const t0 = Date.now();
   await withSession(account, input.cookies, async (current) => {
     const page = current.page;
     if (!current.fresh) {
       await page.goto(APP_URL, { waitUntil: 'domcontentloaded', timeout: PAGE_READY_TIMEOUT_MS });
     }
     current.fresh = false;
-    const ready = await waitForPromptBox(page, discoverModels ? 45000 : 25000);
+    if (!discoverModels) {
+      const signed = await waitForSignedIn(page, 12000);
+      if (!signed.ok) {
+        if (signed.state.status === 'timeout') {
+          log('warn', 'verify timed out', { account_hash: hashOf(account), discover_models: false, ms: Date.now() - t0, ...(await collectPageDiagnostics(page)) });
+        }
+        const status = signed.state.status === 'auth_required' ? 401 : signed.state.status === 'risk_challenge' ? 429 : 504;
+        if (signed.state.status !== 'ok') retireSession(account, current, signed.state.status);
+        sendError(response, status, signed.state.status, signed.state.detail);
+        return;
+      }
+      const cookies = exportCookies(await current.context.cookies());
+      log('info', 'verify ok', { account_hash: hashOf(account), discover_models: false, method: signed.method, ms: Date.now() - t0 });
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ signed_in: true, cookies }));
+      return;
+    }
+    const ready = await waitForPromptBox(page, 45000);
     if (!ready.element) {
       if (ready.state.status === 'timeout') {
-        log('warn', 'verify timed out', { account_hash: hashOf(account), discover_models: discoverModels, ...(await collectPageDiagnostics(page)) });
+        log('warn', 'verify timed out', { account_hash: hashOf(account), discover_models: true, ms: Date.now() - t0, ...(await collectPageDiagnostics(page)) });
       }
       const status = ready.state.status === 'auth_required' ? 401 : ready.state.status === 'risk_challenge' ? 429 : 504;
       if (ready.state.status !== 'ok') retireSession(account, current, ready.state.status);
@@ -965,13 +1000,11 @@ async function handleVerify(response, input) {
       sendError(response, status, postAuth.status, postAuth.detail);
       return;
     }
-    const discovered = discoverModels ? await readModels(page) : null;
+    const discovered = await readModels(page);
     const cookies = exportCookies(await current.context.cookies());
-    const payload = discovered
-      ? { signed_in: true, models: discovered.models, tier: discovered.tier, cookies }
-      : { signed_in: true, cookies };
+    log('info', 'verify ok', { account_hash: hashOf(account), discover_models: true, method: 'prompt_box', ms: Date.now() - t0, models: discovered.models });
     response.writeHead(200, { 'content-type': 'application/json' });
-    response.end(JSON.stringify(payload));
+    response.end(JSON.stringify({ signed_in: true, models: discovered.models, tier: discovered.tier, cookies }));
   }, { fresh });
 }
 
@@ -1011,7 +1044,7 @@ async function handleChat(response, input) {
     }
     current.fresh = false;
     mark('nav');
-    const ready = await waitForPromptBox(page, 30000);
+    const ready = await waitForPromptBox(page, 45000);
     mark('prompt_ready');
     if (!ready.element) {
       const status = ready.state.status === 'auth_required' ? 401 : ready.state.status === 'risk_challenge' ? 429 : 504;
