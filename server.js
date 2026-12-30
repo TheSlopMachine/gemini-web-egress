@@ -59,7 +59,7 @@ const PAUSE_AFTER_MS = 30 * 1000;
 
 const CHALLENGE_URL_PATTERN = /\/sorry\/|captcha|challenge/i;
 const CHALLENGE_TEXT_PATTERN = /unusual traffic|not a robot|verify it's you/i;
-const AUTH_URL_PATTERN = /accounts\.google\.com\/(ServiceLogin|v3\/signin|AccountChooser)/i;
+const AUTH_URL_PATTERN = /accounts\.google\.com\/(ServiceLogin|v3\/signin|AccountChooser|CookieMismatch)/i;
 const MODEL_LIMIT_PATTERN = /reached your limit|limit for this model|try again later|upgrade to|лимит/i;
 const CONVERSATION_ID_PATTERN = /\/app\/([a-zA-Z0-9_-]+)/;
 
@@ -91,7 +91,6 @@ const MODE_BUTTON_SELECTORS = [
   '[role="button"][aria-label*="режим" i]',
   'button[aria-label*="Select mode" i]',
   'button[aria-label*="Выбор режима" i]',
-  'header button[aria-haspopup="menu"]',
 ];
 
 const RESPONSE_SELECTORS = [
@@ -319,7 +318,6 @@ async function openSession(account, cookies) {
     };
     await trackWorkers(opened);
     log('info', 'session opened', { account_hash: hashOf(account), cookies: normalized.length });
-    schedulePause(opened);
     return opened;
   } catch (error) {
     await context.close().catch(() => {});
@@ -332,14 +330,14 @@ function psidHashOf(cookies) {
   return psid ? hashOf(psid.value) : '';
 }
 
-async function withSession(account, cookies, task) {
+async function withSession(account, cookies, task, options = {}) {
   const normalized = normalizeCookies(cookies);
   const incomingPsid = psidHashOf(normalized);
   let entry = sessions.get(account);
-  // Only replace a warm page when the account's primary __Secure-1PSID changed;
-  // rotating cookies inside Chromium should keep the existing page alive.
-  if (entry && entry.session && incomingPsid !== '' && entry.session.psidHash !== incomingPsid) {
-    retireSession(account, entry.session, 'psid_changed');
+  // Replace a warm page when explicitly requested (fresh sign-in) or when the
+  // account's primary __Secure-1PSID changed.
+  if (entry && entry.session && (options.fresh === true || (incomingPsid !== '' && entry.session.psidHash !== incomingPsid))) {
+    retireSession(account, entry.session, options.fresh === true ? 'fresh_sign_in' : 'psid_changed');
     entry = undefined;
   }
   if (!entry) {
@@ -352,24 +350,23 @@ async function withSession(account, cookies, task) {
   }
   entry.lastUsed = Date.now();
   const current = await entry.ready;
-  // Serialize DOM operations per account so concurrent requests never interleave.
-  const run = entry.session
-    ? current.queue.then(async () => {
-        current.busy = true;
-        try {
-          await resume(current);
-          return await task(current);
-        } finally {
-          current.busy = false;
-          entry.lastUsed = Date.now();
-          if (current.retired) {
-            current.context.close().catch(() => {});
-          } else {
-            schedulePause(current);
-          }
-        }
-      })
-    : task(current);
+  // Always serialize DOM operations through current.queue so even the very
+  // first request marks the session busy and never hits the idle pause timer.
+  const run = current.queue.then(async () => {
+    current.busy = true;
+    try {
+      await resume(current);
+      return await task(current);
+    } finally {
+      current.busy = false;
+      entry.lastUsed = Date.now();
+      if (current.retired) {
+        current.context.close().catch(() => {});
+      } else {
+        schedulePause(current);
+      }
+    }
+  });
   current.queue = run.catch(() => {});
   return run;
 }
@@ -390,13 +387,15 @@ async function inspectAuthState(page) {
       const label = (element.textContent || '').trim().toLowerCase();
       return label === 'sign in' || label === 'войти';
     });
-    return { hasToken, text, visibleSignIn };
-  }).catch(() => ({ hasToken: false, text: '', visibleSignIn: false }));
+    const langSelector = document.querySelector('button[data-test-id="lang-selector-button"]');
+    const visibleLangSelector = Boolean(langSelector && langSelector.offsetParent !== null);
+    return { hasToken, text, visibleSignIn, visibleLangSelector };
+  }).catch(() => ({ hasToken: false, text: '', visibleSignIn: false, visibleLangSelector: false }));
   if (CHALLENGE_URL_PATTERN.test(url) || CHALLENGE_TEXT_PATTERN.test(info.text)) {
     return { status: 'risk_challenge', detail: 'Google showed a traffic check' };
   }
-  if (!info.hasToken && info.visibleSignIn) {
-    log('warn', 'auth check failed', { url: url.split('?')[0], has_token: info.hasToken, visible_sign_in: info.visibleSignIn });
+  if (info.visibleSignIn || (!info.hasToken && info.visibleLangSelector)) {
+    log('warn', 'auth check failed', { url: url.split('?')[0], has_token: info.hasToken, visible_sign_in: info.visibleSignIn, visible_lang_selector: info.visibleLangSelector });
     return { status: 'auth_required', detail: 'Gemini page is not signed in' };
   }
   return { status: 'ok', detail: '' };
@@ -419,6 +418,24 @@ async function waitForPromptBox(page, timeoutMs) {
   return { element: null, state: { status: 'timeout', detail: 'Gemini prompt input did not appear' } };
 }
 
+async function collectPageDiagnostics(page) {
+  const url = page.url().split('?')[0];
+  const info = await page.evaluate(() => {
+    const wiz = window.WIZ_global_data || {};
+    const buttons = [...document.querySelectorAll('button, [role="button"]')]
+      .filter((element) => element.offsetParent !== null)
+      .slice(0, 12)
+      .map((element) => (element.getAttribute('aria-label') || element.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 40));
+    return {
+      title: document.title || '',
+      hasToken: typeof wiz.SNlM0e === 'string' && wiz.SNlM0e.length > 0,
+      textLen: document.body ? (document.body.innerText || '').length : 0,
+      buttons,
+    };
+  }).catch(() => ({ title: '', hasToken: false, textLen: 0, buttons: [] }));
+  return { url, ...info };
+}
+
 function mapModelId(text) {
   for (const entry of MODEL_ID_PATTERNS) {
     if (entry.match.test(text)) return entry.id;
@@ -436,25 +453,60 @@ function normalizeEffort(effort) {
 }
 
 async function openModeMenu(page) {
+  const hasOpenMenu = await page.evaluate(() => {
+    const panels = [...document.querySelectorAll('[role="menu"], [role="listbox"], .mat-mdc-menu-panel')];
+    return panels.some((panel) => panel.getBoundingClientRect().height > 0);
+  }).catch(() => false);
+  if (hasOpenMenu) {
+    await page.keyboard.press('Escape').catch(() => {});
+    await page.waitForTimeout(150);
+  }
+  const modelPattern = MODEL_ID_PATTERNS.map((entry) => entry.match.source).join('|');
   const deadline = Date.now() + 8000;
   while (Date.now() < deadline) {
     for (const selector of MODE_BUTTON_SELECTORS) {
       const button = await page.$(selector);
       if (!button || !(await button.isVisible().catch(() => false))) continue;
       await button.click().catch(() => {});
-      await page.waitForTimeout(450);
-      const hasMenu = await page.evaluate(() => Boolean(document.querySelector('[role="menu"], [role="listbox"], .mat-mdc-menu-panel'))).catch(() => false);
-      if (hasMenu) {
-        log('info', 'mode menu opened', { selector });
-        return true;
+      const panelDeadline = Date.now() + 1500;
+      let sawPanel = false;
+      while (Date.now() < panelDeadline) {
+        await page.waitForTimeout(150);
+        const check = await page.evaluate(({ mSrc, rSrc }) => {
+          const modelRegex = new RegExp(mSrc, 'i');
+          const reasonRegex = new RegExp(rSrc, 'i');
+          const panels = [...document.querySelectorAll('[role="menu"], [role="listbox"], .mat-mdc-menu-panel')];
+          let open = false;
+          for (const panel of panels) {
+            if (panel.getBoundingClientRect().height === 0) continue;
+            open = true;
+            const text = (panel.textContent || '').replace(/\s+/g, ' ');
+            const hasRadio = Boolean(panel.querySelector('gem-menu-item, [role="menuitemradio"]'));
+            if (hasRadio || modelRegex.test(text) || reasonRegex.test(text)) {
+              return { open: true, hasModel: true };
+            }
+          }
+          return { open, hasModel: false };
+        }, { mSrc: modelPattern, rSrc: REASONING_SUBMENU_PATTERN.source }).catch(() => ({ open: false, hasModel: false }));
+        if (check.open) sawPanel = true;
+        if (check.hasModel) {
+          log('info', 'mode menu opened', { selector });
+          return true;
+        }
+      }
+      if (sawPanel) {
+        await page.keyboard.press('Escape').catch(() => {});
+        await page.waitForTimeout(150);
       }
     }
     await page.waitForTimeout(400);
   }
   const fallback = await page.evaluate(() => {
     const nodes = [...document.querySelectorAll('button, [role="button"]')];
-    return nodes
-      .filter((element) => element.offsetParent !== null)
+    const visible = nodes.filter((element) => element.offsetParent !== null);
+    const modeLike = visible.filter((element) => /mode|режим|auto|авто|helium|neon|carbon/i.test((element.getAttribute('data-test-id') || '') + ' ' + (element.getAttribute('aria-label') || '') + ' ' + (element.textContent || '')));
+    const picked = modeLike.length > 0 ? modeLike : visible.slice(0, 20);
+    return picked
       .map((element) => ({
         tag: element.tagName,
         text: (element.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 60),
@@ -462,15 +514,26 @@ async function openModeMenu(page) {
         testid: element.getAttribute('data-test-id') || '',
         haspopup: element.getAttribute('aria-haspopup') || '',
       }))
-      .slice(0, 25);
+      .slice(0, 20);
   }).catch(() => []);
   log('warn', 'mode menu not opened', { url: page.url().split('?')[0], candidates: fallback });
   return false;
 }
 
+const UPLOAD_ITEM_PATTERN = /upload files|add from drive|загрузить файлы|добавить с google диска/i;
+
 async function readMenuItems(page) {
-  return page.evaluate(() => {
-    const nodes = [...document.querySelectorAll('[role="menu"] [role="menuitem"], [role="menu"] [role="menuitemradio"], [role="listbox"] [role="option"], .mat-mdc-menu-panel button, .mat-mdc-menu-panel [role="menuitem"]')];
+  return page.evaluate(({ mSrc, rSrc }) => {
+    const modelRegex = new RegExp(mSrc, 'i');
+    const reasonRegex = new RegExp(rSrc, 'i');
+    const panels = [...document.querySelectorAll('[role="menu"], [role="listbox"], .mat-mdc-menu-panel')]
+      .filter((panel) => panel.getBoundingClientRect().height > 0);
+    const target = panels.find((panel) => {
+      const text = (panel.textContent || '').replace(/\s+/g, ' ');
+      return Boolean(panel.querySelector('gem-menu-item, [role="menuitemradio"]')) || modelRegex.test(text) || reasonRegex.test(text);
+    }) || panels[panels.length - 1];
+    if (!target) return [];
+    const nodes = [...target.querySelectorAll('[role="menuitem"], [role="menuitemradio"], [role="option"], button')];
     return nodes.map((node) => {
       const text = (node.textContent || '').replace(/\s+/g, ' ').trim();
       const ariaDisabled = node.getAttribute('aria-disabled') === 'true' || node.hasAttribute('disabled');
@@ -481,6 +544,9 @@ async function readMenuItems(page) {
       const hasSubmenu = node.getAttribute('aria-haspopup') === 'menu' || node.getAttribute('aria-expanded') !== null;
       return { text, locked: ariaDisabled || hasLock, hasSubmenu, tag: node.tagName, role: node.getAttribute('role') || '' };
     });
+  }, {
+    mSrc: MODEL_ID_PATTERNS.map((entry) => entry.match.source).join('|'),
+    rSrc: REASONING_SUBMENU_PATTERN.source,
   }).catch(() => []);
 }
 
@@ -492,6 +558,7 @@ async function readModels(page) {
   const models = [];
   let hasReasoning = false;
   for (const item of items) {
+    if (UPLOAD_ITEM_PATTERN.test(item.text)) continue;
     if (REASONING_SUBMENU_PATTERN.test(item.text) || item.hasSubmenu) {
       if (REASONING_SUBMENU_PATTERN.test(item.text)) hasReasoning = true;
       continue;
@@ -500,9 +567,14 @@ async function readModels(page) {
     const id = mapModelId(item.text);
     if (id && !models.includes(id)) models.push(id);
   }
-  log('info', 'models discovered', { items, models, has_reasoning: hasReasoning });
+  const foundCount = models.length;
   if (models.length === 0) models.push('gemini-auto');
   const paid = models.some((id) => id !== 'gemini-auto');
+  if (foundCount === 0) {
+    log('warn', 'models menu had no recognized models', { items, has_reasoning: hasReasoning });
+  } else {
+    log('info', 'models discovered', { models, has_reasoning: hasReasoning, tier: paid ? 'subscription' : 'free' });
+  }
   return { models, hasReasoning, tier: paid ? 'subscription' : 'free' };
 }
 
@@ -868,24 +940,39 @@ async function handleVerify(response, input) {
     sendError(response, 400, 'bad_request', 'account is required');
     return;
   }
+  const discoverModels = input.discover_models !== false;
+  const fresh = input.fresh === true;
   await withSession(account, input.cookies, async (current) => {
     const page = current.page;
     if (!current.fresh) {
       await page.goto(APP_URL, { waitUntil: 'domcontentloaded', timeout: PAGE_READY_TIMEOUT_MS });
     }
     current.fresh = false;
-    const ready = await waitForPromptBox(page, 25000);
+    const ready = await waitForPromptBox(page, discoverModels ? 45000 : 25000);
     if (!ready.element) {
+      if (ready.state.status === 'timeout') {
+        log('warn', 'verify timed out', { account_hash: hashOf(account), discover_models: discoverModels, ...(await collectPageDiagnostics(page)) });
+      }
       const status = ready.state.status === 'auth_required' ? 401 : ready.state.status === 'risk_challenge' ? 429 : 504;
       if (ready.state.status !== 'ok') retireSession(account, current, ready.state.status);
       sendError(response, status, ready.state.status, ready.state.detail);
       return;
     }
-    const discovered = await readModels(page);
+    const postAuth = await inspectAuthState(page);
+    if (postAuth.status !== 'ok') {
+      const status = postAuth.status === 'auth_required' ? 401 : 429;
+      retireSession(account, current, postAuth.status);
+      sendError(response, status, postAuth.status, postAuth.detail);
+      return;
+    }
+    const discovered = discoverModels ? await readModels(page) : null;
     const cookies = exportCookies(await current.context.cookies());
+    const payload = discovered
+      ? { signed_in: true, models: discovered.models, tier: discovered.tier, cookies }
+      : { signed_in: true, cookies };
     response.writeHead(200, { 'content-type': 'application/json' });
-    response.end(JSON.stringify({ signed_in: true, models: discovered.models, tier: discovered.tier, cookies }));
-  });
+    response.end(JSON.stringify(payload));
+  }, { fresh });
 }
 
 async function handleChat(response, input) {
