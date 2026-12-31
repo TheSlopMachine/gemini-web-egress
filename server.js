@@ -20,7 +20,9 @@ const PAGE_READY_TIMEOUT_MS = 90000;
 const RESPONSE_START_TIMEOUT_MS = 60000;
 const RESPONSE_TOTAL_TIMEOUT_MS = 10 * 60 * 1000;
 const POLL_INTERVAL_MS = 200;
-const STABLE_TICKS_REQUIRED = 6;
+const STABLE_TICKS_REQUIRED = 3;
+const OT_RPC_ID = 'otAQ7b';
+const BLOCKED_URL_PATTERN = /^https?:\/\/(ogads-pa\.clients6\.google\.com|region1\.google-analytics\.com|www\.google-analytics\.com|play\.google\.com\/log)/i;
 // An unfinished JSON answer (a cut-off tool call) must stay unchanged this long
 // before it counts as final, in case Gemini pauses while thinking.
 const STRUCTURED_STABLE_TICKS_REQUIRED = 100;
@@ -228,8 +230,9 @@ async function resume(current) {
 }
 
 function retireSession(account, current, reason) {
-  const entry = sessions.get(account);
-  if (entry && entry.session === current) sessions.delete(account);
+  const key = current && current.sessionKey ? current.sessionKey : account;
+  const entry = sessions.get(key);
+  if (entry && entry.session === current) sessions.delete(key);
   if (current.retired) return;
   current.retired = true;
   clearTimeout(current.pauseTimer);
@@ -292,6 +295,152 @@ function exportCookies(cookies) {
     }));
 }
 
+function extractBatchExecuteFrame(body, rpcId) {
+  if (typeof body !== 'string' || !body) return null;
+  const cleaned = body.replace(/^\)\]\}'\s*/, '');
+  for (const line of cleaned.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith('[')) continue;
+    let parsed;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      continue;
+    }
+    if (!Array.isArray(parsed)) continue;
+    for (const entry of parsed) {
+      if (Array.isArray(entry) && entry[0] === 'wrb.fr' && entry[1] === rpcId && typeof entry[2] === 'string') {
+        try {
+          return JSON.parse(entry[2]);
+        } catch {
+          return null;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function findModeTuples(root) {
+  const results = [];
+  const seen = new Set();
+  const isModeTuple = (node) =>
+    Array.isArray(node)
+    && node.length >= 2
+    && typeof node[0] === 'string'
+    && /^[0-9a-f]{12,24}$/i.test(node[0])
+    && typeof node[1] === 'string'
+    && node[1].length > 0
+    && node[1].length < 80;
+
+  const visit = (node, depth) => {
+    if (!Array.isArray(node) || depth > 6) return;
+    if (node.length > 0 && node.every(isModeTuple)) {
+      for (const tuple of node) {
+        if (!seen.has(tuple[0])) {
+          seen.add(tuple[0]);
+          results.push(tuple);
+        }
+      }
+      return;
+    }
+    for (const child of node) visit(child, depth + 1);
+  };
+  visit(root, 0);
+  return results;
+}
+
+function modelsFromOtAQ7b(body) {
+  const payload = extractBatchExecuteFrame(body, OT_RPC_ID);
+  if (!payload) return null;
+  const tuples = findModeTuples(payload);
+  if (tuples.length === 0) return null;
+  const models = [];
+  for (const tuple of tuples) {
+    const label = [tuple[1], tuple[10], tuple[19], tuple[2], tuple[11]]
+      .filter((part) => typeof part === 'string' && part)
+      .join(' ');
+    const id = mapModelId(label);
+    if (id && !models.includes(id)) models.push(id);
+  }
+  if (models.length === 0) return null;
+  const paid = models.some((id) => id !== 'gemini-auto');
+  return { models, tier: paid ? 'subscription' : 'free', hasReasoning: null };
+}
+
+function attachOtAQ7bListener(page, opened) {
+  opened.otAQ7bPostData = '';
+  opened.otAQ7bBody = '';
+  opened.otAQ7bUpdatedAt = 0;
+  opened.otAQ7bWaiters = [];
+  page.on('response', async (response) => {
+    try {
+      const request = response.request();
+      if (request.method() !== 'POST') return;
+      const url = response.url();
+      if (!url.includes('/_/BardChatUi/data/batchexecute')) return;
+      if (!/(?:^|[?&])rpcids=[^&]*\botAQ7b\b/.test(url)) return;
+      const postData = request.postData() || '';
+      const text = await response.text().catch(() => '');
+      if (!text) return;
+      opened.otAQ7bPostData = postData;
+      opened.otAQ7bBody = text;
+      opened.otAQ7bUpdatedAt = Date.now();
+      const waiters = opened.otAQ7bWaiters;
+      opened.otAQ7bWaiters = [];
+      for (const resolve of waiters) resolve(text);
+    } catch {
+      // Passive capture must never disrupt page navigation.
+    }
+  });
+}
+
+function waitForOtAQ7bBody(current, timeoutMs) {
+  if (current.otAQ7bBody) return Promise.resolve(current.otAQ7bBody);
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      current.otAQ7bWaiters = current.otAQ7bWaiters.filter((fn) => fn !== finish);
+      resolve(value);
+    };
+    const timer = setTimeout(() => finish(''), timeoutMs);
+    current.otAQ7bWaiters.push(finish);
+  });
+}
+
+async function fetchOtAQ7bInPage(page, postDataTemplate) {
+  return page.evaluate(async ({ rpcId, template }) => {
+    const wiz = window.WIZ_global_data || {};
+    const at = wiz.SNlM0e;
+    if (!at) return '';
+    const query = new URLSearchParams({
+      rpcids: rpcId,
+      'source-path': '/app',
+      bl: wiz.cfb2h || '',
+      'f.sid': wiz.FdrFJe || '',
+      hl: 'en',
+      _reqid: String(Math.floor(100000 + Math.random() * 900000)),
+      rt: 'c',
+    });
+    const params = new URLSearchParams(template || '');
+    if (!params.has('f.req')) {
+      params.set('f.req', JSON.stringify([[[rpcId, '[]', null, 'generic']]]));
+    }
+    params.set('at', at);
+    const result = await fetch('/_/BardChatUi/data/batchexecute?' + query.toString(), {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded;charset=UTF-8', 'x-same-domain': '1' },
+      body: params,
+      credentials: 'include',
+    });
+    if (!result.ok) return '';
+    return result.text();
+  }, { rpcId: OT_RPC_ID, template: postDataTemplate }).catch(() => '');
+}
+
 async function openSession(account, cookies) {
   const browser = await launchBrowser();
   const context = await browser.newContext({ locale: 'en-US', viewport: { width: 1366, height: 900 } });
@@ -301,21 +450,32 @@ async function openSession(account, cookies) {
       await context.addCookies(normalized);
     }
     const page = await context.newPage();
-    await page.goto(APP_URL, { waitUntil: 'domcontentloaded', timeout: PAGE_READY_TIMEOUT_MS });
-    const cdp = await context.newCDPSession(page);
+    await page.route('**/*', (route) => {
+      const request = route.request();
+      const type = request.resourceType();
+      if (type === 'image' || type === 'font' || type === 'media' || BLOCKED_URL_PATTERN.test(request.url())) {
+        return route.abort();
+      }
+      return route.continue();
+    });
     const opened = {
       context,
       page,
-      cdp,
+      cdp: null,
       workers: new Set(),
       retired: false,
       paused: false,
       pauseTimer: null,
       busy: false,
       fresh: true,
+      hasReasoning: null,
       queue: Promise.resolve(),
       psidHash: psidHashOf(normalized),
     };
+    attachOtAQ7bListener(page, opened);
+    await page.goto(APP_URL, { waitUntil: 'domcontentloaded', timeout: PAGE_READY_TIMEOUT_MS });
+    const cdp = await context.newCDPSession(page);
+    opened.cdp = cdp;
     await trackWorkers(opened);
     log('info', 'session opened', { account_hash: hashOf(account), cookies: normalized.length });
     return opened;
@@ -333,19 +493,23 @@ function psidHashOf(cookies) {
 async function withSession(account, cookies, task, options = {}) {
   const normalized = normalizeCookies(cookies);
   const incomingPsid = psidHashOf(normalized);
-  let entry = sessions.get(account);
-  // Replace a warm page when explicitly requested (fresh sign-in) or when the
-  // account's primary __Secure-1PSID changed.
+  // Key by __Secure-1PSID hash so sign_in (account key) and post-save calls
+  // (credential ID) share one warm Chromium context for the same account.
+  const sessionKey = incomingPsid || account;
+  let entry = sessions.get(sessionKey);
   if (entry && entry.session && (options.fresh === true || (incomingPsid !== '' && entry.session.psidHash !== incomingPsid))) {
-    retireSession(account, entry.session, options.fresh === true ? 'fresh_sign_in' : 'psid_changed');
+    retireSession(sessionKey, entry.session, options.fresh === true ? 'fresh_sign_in' : 'psid_changed');
     entry = undefined;
   }
   if (!entry) {
-    entry = { ready: openSession(account, cookies), lastUsed: Date.now(), session: null };
-    sessions.set(account, entry);
+    entry = { ready: openSession(sessionKey, cookies), lastUsed: Date.now(), session: null };
+    sessions.set(sessionKey, entry);
     entry.ready.then(
-      (opened) => { entry.session = opened; },
-      () => { if (sessions.get(account) === entry) sessions.delete(account); },
+      (opened) => {
+        opened.sessionKey = sessionKey;
+        entry.session = opened;
+      },
+      () => { if (sessions.get(sessionKey) === entry) sessions.delete(sessionKey); },
     );
   }
   entry.lastUsed = Date.now();
@@ -418,19 +582,69 @@ async function waitForSignedIn(page, timeoutMs) {
   return { ok: false, state: { status: 'auth_required', detail: 'Gemini page is not signed in' }, method: '' };
 }
 
+async function verifyWarmSession(page) {
+  return page.evaluate(async () => {
+    try {
+      const response = await fetch('/app', { method: 'GET', credentials: 'include', redirect: 'manual' });
+      if (response.type === 'opaqueredirect' || response.status === 0) return { status: 'fallback' };
+      if (!response.ok) return { status: 'fallback' };
+      const html = await response.text();
+      if (!/"SNlM0e"\s*:\s*"[^"]+"/.test(html)) return { status: 'fallback' };
+      return { status: 'ok', method: 'fetch_wiz_token' };
+    } catch {
+      return { status: 'fallback' };
+    }
+  }).catch(() => ({ status: 'fallback' }));
+}
+
 async function waitForPromptBox(page, timeoutMs) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    const state = await inspectAuthState(page);
-    if (state.status !== 'ok') return { element: null, state };
-    for (const selector of PROMPT_SELECTORS) {
-      const handle = await page.$(selector);
-      if (handle) {
-        const visible = await handle.isVisible().catch(() => false);
-        if (visible) return { element: handle, state };
+    const check = await page.evaluate(({ selectors, authSrc, challengeSrc, challengeTextSrc }) => {
+      const url = location.href;
+      if (new RegExp(authSrc, 'i').test(url)) {
+        return { status: 'auth_required', detail: 'redirected to Google sign-in', selector: '' };
       }
+      const wiz = window.WIZ_global_data || {};
+      const hasToken = typeof wiz.SNlM0e === 'string' && wiz.SNlM0e.length > 0;
+      const text = document.body ? document.body.innerText : '';
+      if (new RegExp(challengeSrc, 'i').test(url) || new RegExp(challengeTextSrc, 'i').test(text)) {
+        return { status: 'risk_challenge', detail: 'Google showed a traffic check', selector: '' };
+      }
+      const buttons = [...document.querySelectorAll('a, button')];
+      const visibleSignIn = buttons.some((element) => {
+        if (element.offsetParent === null) return false;
+        const label = (element.textContent || '').trim().toLowerCase();
+        return label === 'sign in' || label === 'войти';
+      });
+      const langSelector = document.querySelector('button[data-test-id="lang-selector-button"]');
+      const visibleLangSelector = Boolean(langSelector && langSelector.offsetParent !== null);
+      if (visibleSignIn || (!hasToken && visibleLangSelector)) {
+        return { status: 'auth_required', detail: 'Gemini page is not signed in', selector: '', hasToken, visibleSignIn, visibleLangSelector };
+      }
+      for (const selector of selectors) {
+        const element = document.querySelector(selector);
+        if (element && element.offsetParent !== null) {
+          return { status: 'ok', detail: '', selector, hasToken };
+        }
+      }
+      return { status: 'ok', detail: '', selector: '', hasToken };
+    }, {
+      selectors: PROMPT_SELECTORS,
+      authSrc: AUTH_URL_PATTERN.source,
+      challengeSrc: CHALLENGE_URL_PATTERN.source,
+      challengeTextSrc: CHALLENGE_TEXT_PATTERN.source,
+    }).catch(() => ({ status: 'ok', detail: '', selector: '', hasToken: false }));
+
+    if (check.status !== 'ok') {
+      log('warn', 'auth check failed', { status: check.status, detail: check.detail, has_token: check.hasToken, visible_sign_in: check.visibleSignIn, visible_lang_selector: check.visibleLangSelector });
+      return { element: null, state: { status: check.status, detail: check.detail } };
     }
-    await page.waitForTimeout(250);
+    if (check.selector) {
+      const handle = await page.$(check.selector);
+      if (handle) return { element: handle, state: { status: 'ok', detail: '', hasToken: check.hasToken } };
+    }
+    await page.waitForTimeout(150);
   }
   return { element: null, state: { status: 'timeout', detail: 'Gemini prompt input did not appear' } };
 }
@@ -595,9 +809,27 @@ async function readModels(page) {
   return { models, hasReasoning, tier: paid ? 'subscription' : 'free' };
 }
 
+async function readCurrentModeLabel(page) {
+  return page.evaluate((selectors) => {
+    for (const selector of selectors) {
+      const element = document.querySelector(selector);
+      if (element && element.offsetParent !== null) {
+        return ((element.getAttribute('aria-label') || '') + ' ' + (element.textContent || '')).replace(/\s+/g, ' ').trim();
+      }
+    }
+    return '';
+  }, MODE_BUTTON_SELECTORS).catch(() => '');
+}
+
 async function selectModel(page, wantedModel) {
   if (!wantedModel || typeof wantedModel !== 'string') return;
-  const entry = MODEL_ID_PATTERNS.find((candidate) => candidate.id === wantedModel.trim().toLowerCase());
+  const normalizedTarget = wantedModel.trim().toLowerCase();
+  const activeLabel = await readCurrentModeLabel(page);
+  if (activeLabel && mapModelId(activeLabel) === normalizedTarget) {
+    log('info', 'mode already selected', { model: normalizedTarget });
+    return;
+  }
+  const entry = MODEL_ID_PATTERNS.find((candidate) => candidate.id === normalizedTarget);
   const pattern = entry ? entry.match.source : wantedModel.trim();
   const opened = await openModeMenu(page);
   if (!opened) return;
@@ -876,14 +1108,14 @@ async function insertPrompt(page, promptBox, prompt) {
   log('info', 'prompt insert', { ms: Date.now() - started, length: prompt.length });
 }
 async function submitPrompt(page, prompt) {
-  let promptBox = null;
-  for (const selector of PROMPT_SELECTORS) {
-    const handle = await page.$(selector);
-    if (handle && (await handle.isVisible().catch(() => false))) {
-      promptBox = handle;
-      break;
+  const matchedSelector = await page.evaluate((selectors) => {
+    for (const selector of selectors) {
+      const element = document.querySelector(selector);
+      if (element && element.offsetParent !== null) return selector;
     }
-  }
+    return '';
+  }, PROMPT_SELECTORS).catch(() => '');
+  let promptBox = matchedSelector ? await page.$(matchedSelector) : null;
   if (!promptBox) {
     const retry = await waitForPromptBox(page, 10000);
     if (!retry.element) {
@@ -893,16 +1125,17 @@ async function submitPrompt(page, prompt) {
   }
   await insertPrompt(page, promptBox, prompt);
   await page.waitForTimeout(150);
-  for (const selector of SEND_SELECTORS) {
-    const button = await page.$(selector);
-    if (!button) continue;
-    const visible = await button.isVisible().catch(() => false);
-    const disabled = await button.isDisabled().catch(() => true);
-    if (visible && !disabled) {
-      await button.click();
-      return;
+  const clicked = await page.evaluate((selectors) => {
+    for (const selector of selectors) {
+      const button = document.querySelector(selector);
+      if (!button || button.offsetParent === null) continue;
+      if (button.disabled || button.getAttribute('aria-disabled') === 'true') continue;
+      button.click();
+      return true;
     }
-  }
+    return false;
+  }, SEND_SELECTORS).catch(() => false);
+  if (clicked) return;
   await page.keyboard.press('Enter');
 }
 
@@ -962,11 +1195,22 @@ async function handleVerify(response, input) {
   const t0 = Date.now();
   await withSession(account, input.cookies, async (current) => {
     const page = current.page;
-    if (!current.fresh) {
-      await page.goto(APP_URL, { waitUntil: 'domcontentloaded', timeout: PAGE_READY_TIMEOUT_MS });
-    }
-    current.fresh = false;
+    const wasFresh = current.fresh;
     if (!discoverModels) {
+      if (!wasFresh && page.url().startsWith(APP_URL)) {
+        const warm = await verifyWarmSession(page);
+        if (warm.status === 'ok') {
+          const cookies = exportCookies(await current.context.cookies());
+          log('info', 'verify ok', { account_hash: hashOf(account), discover_models: false, method: warm.method, ms: Date.now() - t0 });
+          response.writeHead(200, { 'content-type': 'application/json' });
+          response.end(JSON.stringify({ signed_in: true, cookies }));
+          return;
+        }
+      }
+      if (!wasFresh) {
+        await page.goto(APP_URL, { waitUntil: 'domcontentloaded', timeout: PAGE_READY_TIMEOUT_MS });
+      }
+      current.fresh = false;
       const signed = await waitForSignedIn(page, 12000);
       if (!signed.ok) {
         if (signed.state.status === 'timeout') {
@@ -982,6 +1226,35 @@ async function handleVerify(response, input) {
       response.writeHead(200, { 'content-type': 'application/json' });
       response.end(JSON.stringify({ signed_in: true, cookies }));
       return;
+    }
+    if (!wasFresh && !page.url().startsWith(APP_URL)) {
+      await page.goto(APP_URL, { waitUntil: 'domcontentloaded', timeout: PAGE_READY_TIMEOUT_MS });
+    }
+    current.fresh = false;
+    const signed = await waitForSignedIn(page, 15000);
+    if (!signed.ok) {
+      if (signed.state.status === 'timeout') {
+        log('warn', 'verify timed out', { account_hash: hashOf(account), discover_models: true, ms: Date.now() - t0, ...(await collectPageDiagnostics(page)) });
+      }
+      const status = signed.state.status === 'auth_required' ? 401 : signed.state.status === 'risk_challenge' ? 429 : 504;
+      if (signed.state.status !== 'ok') retireSession(account, current, signed.state.status);
+      sendError(response, status, signed.state.status, signed.state.detail);
+      return;
+    }
+    let otBody = wasFresh ? await waitForOtAQ7bBody(current, 8000) : '';
+    if (!otBody) {
+      otBody = await fetchOtAQ7bInPage(page, current.otAQ7bPostData);
+    }
+    if (otBody) {
+      const fastModels = modelsFromOtAQ7b(otBody);
+      if (fastModels) {
+        const cookies = exportCookies(await current.context.cookies());
+        log('info', 'verify ok', { account_hash: hashOf(account), discover_models: true, method: 'otAQ7b', ms: Date.now() - t0, models: fastModels.models, tier: fastModels.tier });
+        response.writeHead(200, { 'content-type': 'application/json' });
+        response.end(JSON.stringify({ signed_in: true, models: fastModels.models, tier: fastModels.tier, cookies }));
+        return;
+      }
+      log('warn', 'otAQ7b parse empty', { account_hash: hashOf(account), len: otBody.length });
     }
     const ready = await waitForPromptBox(page, 45000);
     if (!ready.element) {
@@ -1001,8 +1274,9 @@ async function handleVerify(response, input) {
       return;
     }
     const discovered = await readModels(page);
+    current.hasReasoning = discovered.hasReasoning;
     const cookies = exportCookies(await current.context.cookies());
-    log('info', 'verify ok', { account_hash: hashOf(account), discover_models: true, method: 'prompt_box', ms: Date.now() - t0, models: discovered.models });
+    log('info', 'verify ok', { account_hash: hashOf(account), discover_models: true, method: 'prompt_box', ms: Date.now() - t0, models: discovered.models, has_reasoning: discovered.hasReasoning });
     response.writeHead(200, { 'content-type': 'application/json' });
     response.end(JSON.stringify({ signed_in: true, models: discovered.models, tier: discovered.tier, cookies }));
   }, { fresh });
@@ -1056,7 +1330,7 @@ async function handleChat(response, input) {
       await selectModel(page, input.model);
       current.selectedModel = input.model;
     }
-    if (input.reasoning_effort && current.selectedEffort !== input.reasoning_effort) {
+    if (input.reasoning_effort && input.reasoning_effort !== 'none' && current.hasReasoning !== false && current.selectedEffort !== input.reasoning_effort) {
       await selectReasoningEffort(page, input.reasoning_effort);
       current.selectedEffort = input.reasoning_effort;
     }

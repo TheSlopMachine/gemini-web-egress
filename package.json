@@ -1,6 +1,6 @@
 {
   "name": "gemini-web-egress",
-  "version": "1.0.5",
+  "version": "1.0.6",
   "private": true,
   "description": "Drives gemini.google.com inside a headless Chromium page over HTTP and SSE",
   "license": "MIT",
